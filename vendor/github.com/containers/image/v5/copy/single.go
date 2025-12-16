@@ -478,6 +478,11 @@ func (ic *imageCopier) copyLayers(ctx context.Context) ([]compressiontypes.Algor
 		// Ensure we wait for all layers to be copied. progressPool.Wait() must not be called while any of the copyLayerHelpers interact with the progressPool.
 		defer copyGroup.Wait()
 
+		// Some transports may not provide DockerReference(); additional layer store lookup benefits from having a non-empty reference.
+		srcRefForReuse := dockerReferenceForReuse(ic.c.rawSource.Reference())
+		if srcRefForReuse == nil {
+			logrus.Debugf("source reference %q does not provide a usable Docker reference for blob reuse", transports.ImageName(ic.c.rawSource.Reference()))
+		}
 		for i, srcLayer := range srcInfos {
 			err = ic.c.concurrentBlobCopiesSemaphore.Acquire(ctx, 1)
 			if err != nil {
@@ -485,7 +490,7 @@ func (ic *imageCopier) copyLayers(ctx context.Context) ([]compressiontypes.Algor
 				return fmt.Errorf("copying layer: %w", err)
 			}
 			copyGroup.Add(1)
-			go copyLayerHelper(i, srcLayer, layersToEncrypt.Contains(i), progressPool, ic.c.rawSource.Reference().DockerReference())
+			go copyLayerHelper(i, srcLayer, layersToEncrypt.Contains(i), progressPool, srcRefForReuse)
 		}
 
 		// A call to copyGroup.Wait() is done at this point by the defer above.
@@ -637,6 +642,27 @@ func compressionAlgorithmFromMIMEType(srcInfo types.BlobInfo) *compressiontypes.
 		return &compression.Zstd
 	}
 	return nil
+}
+
+// dockerReferenceForReuse returns a best-effort docker/reference.Named for blob reuse.
+// A non-nil value is important for overlay additional layer store lookup (imageref is part of the lookup key when :ref is configured).
+func dockerReferenceForReuse(ref types.ImageReference) reference.Named {
+	if ref == nil {
+		return nil
+	}
+	if n := ref.DockerReference(); n != nil {
+		return n
+	}
+	// Fall back to parsing the reference within transport (e.g. "ghcr.io/repo/image:tag").
+	within := ref.StringWithinTransport()
+	if within == "" {
+		return nil
+	}
+	n, err := reference.ParseNormalizedNamed(within)
+	if err != nil {
+		return nil
+	}
+	return n
 }
 
 // copyLayer copies a layer with srcInfo (with known Digest and Annotations and possibly known Size) in src to dest, perhaps (de/re/)compressing it,
